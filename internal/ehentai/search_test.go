@@ -96,3 +96,55 @@ func TestSearchRejectsUntrustedInputAndNavigation(t *testing.T) {
 		t.Fatalf("unsafe navigation: %+v, %v", result, err)
 	}
 }
+
+func TestSearchThumbnails(t *testing.T) {
+	for _, tc := range []struct {
+		name, image, want string
+	}{
+		{"image src", `<img src="https://ehgt.org/t/a.jpg">`, "https://ehgt.org/t/a.jpg"},
+		{"lazy image", `<img src="data:image/gif;base64,AA" data-src="//s.ehgt.org/t/a.jpg">`, "https://s.ehgt.org/t/a.jpg"},
+		{"relative image", `<img src="/thumb/a.jpg">`, "https://e-hentai.org/thumb/a.jpg"},
+		{"css background", `<div style="width:120px; background: transparent url('https://ehgt.org/t/a.jpg') no-repeat"></div>`, "https://ehgt.org/t/a.jpg"},
+		{"css background image", `<div style="background-image: url(&quot;//s.ehgt.org/t/a.jpg&quot;)"></div>`, "https://s.ehgt.org/t/a.jpg"},
+		{"missing", ``, ""},
+		{"foreign", `<img src="https://evil.test/a.jpg">`, ""},
+		{"lookalike", `<img src="https://ehgt.org.evil.test/a.jpg">`, ""},
+		{"insecure", `<img src="http://ehgt.org/a.jpg">`, ""},
+		{"credentials", `<img src="https://user@ehgt.org/a.jpg">`, ""},
+		{"port", `<img src="https://ehgt.org:443/a.jpg">`, ""},
+		{"unsafe css", `<div style="background:url(https://evil.test/a.jpg)"></div>`, ""},
+		{"script url", `<img src="javascript:alert(1)">`, ""},
+		{"malformed url", `<img src="https://ehgt.org:invalid/a.jpg">`, ""},
+		{"background position only", `<div style="background-position: url(https://ehgt.org/a.jpg)"></div>`, ""},
+		{"fallback", `<img data-src="https://evil.test/a.jpg" src="https://ehgt.org/a.jpg">`, "https://ehgt.org/a.jpg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := searchTestClient(t, func(r *http.Request) (*http.Response, error) {
+				return searchResponse(r, `<table class="itg"><tr><td>`+tc.image+`</td><td><div class="cn">Manga</div><a href="/g/123/abcdef1234/"><div class="glink">Title</div></a></td></tr></table>`), nil
+			})
+			result, err := c.Search(context.Background(), SearchOptions{})
+			if err != nil || len(result.Items) != 1 || result.Items[0].Thumb != tc.want {
+				t.Fatalf("got %+v, %v; want thumbnail %q", result, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSearchThumbnailsStayWithTheirRows(t *testing.T) {
+	c := searchTestClient(t, func(r *http.Request) (*http.Response, error) {
+		return searchResponse(r, `<table class="itg">
+			<tr><td><img src="https://ehgt.org/first.jpg"></td><td><div class="cn">Manga</div><a href="/g/1/abcdef1234/"><div class="glink">First</div></a></td></tr>
+			<tr><td></td><td><div class="cn">Manga</div><a href="/g/2/abcdef1234/"><div class="glink">Second</div></a></td></tr>
+			<tr><td><img src="https://ehgt.org/third.jpg"></td><td><div class="cn">Manga</div><a href="/g/3/abcdef1234/"><div class="glink">Third</div></a></td></tr>
+		</table>`), nil
+	})
+	result, err := c.Search(context.Background(), SearchOptions{})
+	if err != nil || len(result.Items) != 3 {
+		t.Fatalf("got %+v, %v", result, err)
+	}
+	for i, want := range []string{"https://ehgt.org/first.jpg", "", "https://ehgt.org/third.jpg"} {
+		if result.Items[i].Thumb != want {
+			t.Errorf("item %d: got thumbnail %q; want %q", i, result.Items[i].Thumb, want)
+		}
+	}
+}

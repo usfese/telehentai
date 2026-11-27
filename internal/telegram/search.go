@@ -16,6 +16,7 @@ import (
 	"github.com/go-telegram/bot/models"
 
 	"github.com/usfese/telehentai/internal/ehentai"
+	"github.com/usfese/telehentai/internal/tags"
 )
 
 type searcher interface {
@@ -26,11 +27,15 @@ var searchCategories = []string{"", "Doujinshi", "Manga", "Artist CG", "Game CG"
 
 const searchLifetime = time.Hour
 const maxSearchSessions = 500
+const searchPageSize = 5
 
 type searchSession struct {
 	mu             sync.Mutex
 	userID, chatID int64
 	messageID      int
+	threadID       int
+	mediaIDs       []int
+	offset         int
 	expires        time.Time
 	revision       uint64
 	options        ehentai.SearchOptions
@@ -56,7 +61,7 @@ func (b *Bot) startSearch(ctx context.Context, api *bot.Bot, msg *models.Message
 		b.reply(ctx, api, msg, "搜索暂不可用。")
 		return
 	}
-	options := ehentai.SearchOptions{Query: query}
+	options := ehentai.SearchOptions{Query: tags.SearchQuery(query)}
 	result, err := client.Search(ctx, options)
 	if err != nil {
 		b.logger.Warn("搜索画廊失败", "err", err)
@@ -70,7 +75,7 @@ func (b *Bot) startSearch(ctx context.Context, api *bot.Bot, msg *models.Message
 		return
 	}
 	id := hex.EncodeToString(random[:])
-	s := &searchSession{userID: msg.From.ID, chatID: msg.Chat.ID, expires: time.Now().Add(searchLifetime), options: options, result: result}
+	s := &searchSession{userID: msg.From.ID, chatID: msg.Chat.ID, threadID: msg.MessageThreadID, expires: time.Now().Add(searchLifetime), options: options, result: result}
 	// Hold the session lock until the message ID is known, so an immediate callback cannot race setup.
 	s.mu.Lock()
 	b.searchMu.Lock()
@@ -91,13 +96,16 @@ func (b *Bot) startSearch(ctx context.Context, api *bot.Bot, msg *models.Message
 	}
 	b.searches[id] = s
 	b.searchMu.Unlock()
+	page := searchPage(result, 0)
+	s.mediaIDs = b.sendSearchMedia(ctx, api, s.chatID, s.threadID, page)
 	sent, err := api.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID,
-		Text: searchText(options, result), ParseMode: models.ParseModeHTML,
+		Text: searchText(options, page), ParseMode: models.ParseModeHTML,
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
-		ReplyMarkup:        searchKeyboard(id, s.revision, options, result),
+		ReplyMarkup:        searchKeyboard(id, s.revision, options, page),
 	})
 	if err != nil {
+		b.deleteSearchMedia(ctx, api, s.chatID, s.mediaIDs)
 		b.searchMu.Lock()
 		delete(b.searches, id)
 		b.searchMu.Unlock()
@@ -135,12 +143,29 @@ func (b *Bot) handleSearchCallback(ctx context.Context, api *bot.Bot, q *models.
 	if time.Now().After(s.expires) || s.userID != q.From.ID || s.chatID != msg.Chat.ID || s.messageID != msg.ID || revision != s.revision {
 		return
 	}
-	options := s.options
+	options, result, offset := s.options, s.result, s.offset
+	needsSearch := false
 	switch parts[3] {
 	case "p":
-		options.Cursor = s.result.Prev
+		if offset > 0 {
+			offset -= searchPageSize
+		} else if result.Prev != "" {
+			options.Cursor = result.Prev
+			needsSearch = true
+			offset = -1 // Open the last local page of the preceding remote page.
+		} else {
+			return
+		}
 	case "n":
-		options.Cursor = s.result.Next
+		if offset+searchPageSize < len(result.Items) {
+			offset += searchPageSize
+		} else if result.Next != "" {
+			options.Cursor = result.Next
+			needsSearch = true
+			offset = 0
+		} else {
+			return
+		}
 	default:
 		if !strings.HasPrefix(parts[3], "c") {
 			return
@@ -151,30 +176,103 @@ func (b *Bot) handleSearchCallback(ctx context.Context, api *bot.Bot, q *models.
 		}
 		options.Category = searchCategories[index]
 		options.Cursor = ""
+		offset = 0
+		needsSearch = true
 	}
-	if (parts[3] == "p" || parts[3] == "n") && options.Cursor == "" {
-		return
+	if needsSearch {
+		client, ok := b.resolver.(searcher)
+		if !ok {
+			return
+		}
+		var err error
+		result, err = client.Search(ctx, options)
+		if err != nil {
+			b.logger.Warn("搜索画廊失败", "err", err)
+			return
+		}
+		if offset < 0 {
+			offset = 0
+			if len(result.Items) > 0 {
+				offset = (len(result.Items) - 1) / searchPageSize * searchPageSize
+			}
+		}
 	}
-	client, ok := b.resolver.(searcher)
-	if !ok {
-		return
-	}
-	result, err := client.Search(ctx, options)
-	if err != nil {
-		b.logger.Warn("搜索画廊失败", "err", err)
-		return
-	}
+	page := searchPage(result, offset)
+	newMedia := b.sendSearchMedia(ctx, api, s.chatID, s.threadID, page)
 	nextRevision := s.revision + 1
 	_, err = api.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID: s.chatID, MessageID: s.messageID, Text: searchText(options, result),
+		ChatID: s.chatID, MessageID: s.messageID, Text: searchText(options, page),
 		ParseMode: models.ParseModeHTML, LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
-		ReplyMarkup: searchKeyboard(parts[1], nextRevision, options, result),
+		ReplyMarkup: searchKeyboard(parts[1], nextRevision, options, page),
 	})
 	if err != nil {
+		b.deleteSearchMedia(ctx, api, s.chatID, newMedia)
 		b.logger.Warn("更新搜索结果失败", "err", err)
 		return
 	}
-	s.options, s.result, s.revision = options, result, nextRevision
+	b.deleteSearchMedia(ctx, api, s.chatID, s.mediaIDs)
+	s.options, s.result, s.offset, s.mediaIDs, s.revision = options, result, offset, newMedia, nextRevision
+}
+
+// searchPage exposes local page boundaries as well as the remote cursors.
+func searchPage(result ehentai.SearchResult, offset int) ehentai.SearchResult {
+	end := offset + searchPageSize
+	if end > len(result.Items) {
+		end = len(result.Items)
+	}
+	page := ehentai.SearchResult{Items: result.Items[offset:end], Prev: result.Prev, Next: result.Next}
+	if offset > 0 {
+		page.Prev = "local"
+	}
+	if end < len(result.Items) {
+		page.Next = "local"
+	}
+	return page
+}
+
+// The control message always contains all links, even when Telegram cannot fetch
+// one or more thumbnails. A failed album is retried one photo at a time.
+func (b *Bot) sendSearchMedia(ctx context.Context, api *bot.Bot, chatID int64, threadID int, page ehentai.SearchResult) []int {
+	var media []models.InputMedia
+	for _, item := range page.Items {
+		if item.Thumb == "" || len(item.URL) > 300 {
+			continue
+		}
+		if _, err := ehentai.ParseLink(item.URL); err != nil {
+			continue
+		}
+		title := truncate(item.Title, 100)
+		if title == "" {
+			title = item.URL
+		}
+		media = append(media, &models.InputMediaPhoto{Media: item.Thumb, Caption: `<a href="` + html.EscapeString(item.URL) + `">` + html.EscapeString(title) + `</a>`, ParseMode: models.ParseModeHTML})
+	}
+	var ids []int
+	if len(media) >= 2 {
+		messages, err := api.SendMediaGroup(ctx, &bot.SendMediaGroupParams{ChatID: chatID, MessageThreadID: threadID, Media: media})
+		if err == nil {
+			for _, message := range messages {
+				ids = append(ids, message.ID)
+			}
+			return ids
+		}
+	}
+	for _, entry := range media {
+		photo := entry.(*models.InputMediaPhoto)
+		message, err := api.SendPhoto(ctx, &bot.SendPhotoParams{ChatID: chatID, MessageThreadID: threadID, Photo: &models.InputFileString{Data: photo.Media}, Caption: photo.Caption, ParseMode: photo.ParseMode})
+		if err == nil {
+			ids = append(ids, message.ID)
+		}
+	}
+	return ids
+}
+
+func (b *Bot) deleteSearchMedia(ctx context.Context, api *bot.Bot, chatID int64, ids []int) {
+	for _, id := range ids {
+		if _, err := api.DeleteMessage(ctx, &bot.DeleteMessageParams{ChatID: chatID, MessageID: id}); err != nil {
+			b.logger.Warn("删除旧搜索图片失败", "err", err)
+		}
+	}
 }
 
 func searchKeyboard(id string, revision uint64, options ehentai.SearchOptions, result ehentai.SearchResult) *models.InlineKeyboardMarkup {

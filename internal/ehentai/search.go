@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,7 @@ type SearchItem struct {
 	Title    string
 	URL      string
 	Category string
+	Thumb    string
 }
 
 // SearchResult 包含当前页及可用于下一次搜索的游标。
@@ -117,6 +119,66 @@ func nodeText(n *html.Node) string {
 	}
 	visit(n)
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+var searchBackgroundURL = regexp.MustCompile(`(?i)(?:^|;)\s*background(?:-image)?\s*:[^;]*?\burl\(\s*(['"]?)([^'")]+)['"]?\s*\)`)
+
+// searchThumbURL only accepts HTTPS URLs on the sites that serve E-Hentai thumbnails.
+func searchThumbURL(raw string, base *url.URL) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u = base.ResolveReference(u)
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	trusted := false
+	for _, domain := range []string{"e-hentai.org", "exhentai.org", "ehgt.org", "hath.network"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			trusted = true
+			break
+		}
+	}
+	if !trusted {
+		return ""
+	}
+	return u.String()
+}
+
+func searchRowThumb(row *html.Node, base *url.URL) string {
+	var thumb string
+	var visit func(*html.Node)
+	visit = func(n *html.Node) {
+		if thumb != "" {
+			return
+		}
+		if n.Type == html.ElementNode {
+			if n.Data == "img" {
+				// Lazy-loaded images often use a placeholder in src.
+				for _, attr := range []string{"data-src", "src"} {
+					if thumb = searchThumbURL(nodeAttr(n, attr), base); thumb != "" {
+						return
+					}
+				}
+			}
+			if match := searchBackgroundURL.FindStringSubmatch(nodeAttr(n, "style")); match != nil {
+				if thumb = searchThumbURL(match[2], base); thumb != "" {
+					return
+				}
+			}
+		}
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			visit(child)
+		}
+	}
+	visit(row)
+	return thumb
 }
 
 func parseSearchPage(data []byte, base *url.URL) (SearchResult, error) {
@@ -217,7 +279,7 @@ func parseSearchPage(data []byte, base *url.URL) (SearchResult, error) {
 					rowErr = fmt.Errorf("%w: 无效的搜索结果", ErrParse)
 					return
 				}
-				result.Items = append(result.Items, SearchItem{Title: title, URL: galleryURL(GalleryRef{Site: link.Site, GID: link.GID, Token: link.Token}), Category: category})
+				result.Items = append(result.Items, SearchItem{Title: title, URL: galleryURL(GalleryRef{Site: link.Site, GID: link.GID, Token: link.Token}), Category: category, Thumb: searchRowThumb(n, base)})
 			}
 			return
 		}

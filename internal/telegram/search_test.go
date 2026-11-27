@@ -142,3 +142,91 @@ func TestSearchCallbacksBoundAndSerialized(t *testing.T) {
 		t.Fatalf("category search did not reset pagination: %+v", resolver.calls)
 	}
 }
+
+func TestSearchPageLocalAndRemoteBoundaries(t *testing.T) {
+	result := ehentai.SearchResult{Items: make([]ehentai.SearchItem, 12), Prev: "prev", Next: "next"}
+	for _, tc := range []struct {
+		offset, count int
+		prev, next    string
+	}{{0, 5, "prev", "local"}, {5, 5, "local", "local"}, {10, 2, "local", "next"}} {
+		page := searchPage(result, tc.offset)
+		if len(page.Items) != tc.count || page.Prev != tc.prev || page.Next != tc.next {
+			t.Fatalf("offset %d: %+v", tc.offset, page)
+		}
+	}
+}
+
+func TestSearchMediaAlbumFailureFallsBackInTopic(t *testing.T) {
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		methods = append(methods, method)
+		w.Header().Set("Content-Type", "application/json")
+		if method == "sendMediaGroup" {
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"bad image"}`)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil || r.FormValue("message_thread_id") != "42" {
+			t.Errorf("missing topic on %s: %v", method, err)
+		}
+		if method == "sendPhoto" && strings.Contains(r.FormValue("photo"), "bad") {
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"bad image"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":11,"date":1,"chat":{"id":9,"type":"supergroup"}}}`)
+	}))
+	defer server.Close()
+	api, err := bot.New("token", bot.WithSkipGetMe(), bot.WithServerURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Bot{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	page := ehentai.SearchResult{Items: []ehentai.SearchItem{
+		{Title: "one", URL: "https://e-hentai.org/g/1/abcdef1234/", Thumb: "https://example.com/good.jpg"},
+		{Title: "two", URL: "https://e-hentai.org/g/2/abcdef1234/", Thumb: "https://example.com/bad.jpg"},
+		{Title: "three", URL: "https://e-hentai.org/g/3/abcdef1234/"},
+	}}
+	ids := b.sendSearchMedia(context.Background(), api, 9, 42, page)
+	if len(ids) != 1 || ids[0] != 11 || strings.Join(methods, ",") != "sendMediaGroup,sendPhoto,sendPhoto" {
+		t.Fatalf("ids %v methods %v", ids, methods)
+	}
+	if text := searchText(ehentai.SearchOptions{Query: "test"}, page); !strings.Contains(text, "three") || !strings.Contains(text, "two") {
+		t.Fatalf("fallback links missing: %s", text)
+	}
+}
+
+func TestSearchCallbackPaginatesLocallyBeforeFetching(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":7,"date":1,"chat":{"id":9,"type":"private"}}}`)
+		} else {
+			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+		}
+	}))
+	defer server.Close()
+	api, err := bot.New("token", bot.WithSkipGetMe(), bot.WithServerURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &testSearchResolver{}
+	id := strings.Repeat("b", 24)
+	session := &searchSession{userID: 1, chatID: 9, messageID: 7, expires: time.Now().Add(time.Hour), result: ehentai.SearchResult{Items: make([]ehentai.SearchItem, 6), Next: "remote"}}
+	b := &Bot{cfg: Config{AllowAllUsers: true}, resolver: resolver, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), searches: map[string]*searchSession{id: session}}
+	callback := func(revision int, action string) {
+		b.handleSearchCallback(context.Background(), api, &models.CallbackQuery{ID: "id", From: models.User{ID: 1}, Data: fmt.Sprintf("s:%s:%d:%s", id, revision, action), Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: 7, Chat: models.Chat{ID: 9}}}})
+	}
+	callback(0, "n")
+	if session.offset != 5 || len(resolver.calls) != 0 {
+		t.Fatalf("local next: offset %d calls %v", session.offset, resolver.calls)
+	}
+	callback(1, "p")
+	if session.offset != 0 || len(resolver.calls) != 0 {
+		t.Fatalf("local previous: offset %d calls %v", session.offset, resolver.calls)
+	}
+	callback(2, "n")
+	callback(3, "n")
+	if len(resolver.calls) != 1 || resolver.calls[0].Cursor != "remote" || session.offset != 0 {
+		t.Fatalf("remote next: offset %d calls %v", session.offset, resolver.calls)
+	}
+}

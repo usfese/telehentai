@@ -48,3 +48,54 @@ func TestGroupTags(t *testing.T) {
 		t.Fatalf("未翻译标签应保留原文，得到 %v", got)
 	}
 }
+
+func TestSearchQuery(t *testing.T) {
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"萝莉", `female:"lolicon"`},
+		{" 女性：萝莉 ", `female:"lolicon"`},
+		{`female:"萝莉"`, `female:"lolicon"`},
+		{"FEMALE:萝莉", `female:"lolicon"`},
+		{"女:萝莉", `female:"lolicon"`},
+		{"男性:正太", `male:"shotacon"`},
+		{"男：正太", `male:"shotacon"`},
+		{"language:汉语", `language:"chinese"`},
+		{"语言：汉语", `language:"chinese"`},
+		{"萝莉作品标题", "萝莉作品标题"},
+		{"汉语", "汉语"},
+		{"lolicon", "lolicon"},
+		{`female:"lolicon"`, `female:"lolicon"`},
+		{"female:unknown", "female:unknown"},
+		{"未知:萝莉", "未知:萝莉"},
+		{"female:不存在的标签", "female:不存在的标签"},
+		{"萝莉 汉语", "萝莉 汉语"},
+		{`female:"萝莉" language:chinese`, `female:"萝莉" language:chinese`},
+		{"-female:萝莉", "-female:萝莉"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query, func(t *testing.T) {
+			if got := SearchQuery(tc.query); got != tc.want {
+				t.Errorf("SearchQuery(%q) = %q, want %q", tc.query, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReverseTagsAmbiguous(t *testing.T) {
+	reverse := reverseTags(map[string]map[string]string{
+		"female": {"first": "重复", "second": "重复", "third": "唯一"},
+		"male":   {"first": "重复"},
+	})
+	if got := reverse["female"]["重复"]; got != "" {
+		t.Errorf("ambiguous translation = %q, want no match", got)
+	}
+	if got := reverse["female"]["唯一"]; got != "third" {
+		t.Errorf("unique translation = %q, want third", got)
+	}
+	if got := reverse["male"]["重复"]; got != "first" {
+		t.Errorf("separate namespace translation = %q, want first", got)
+	}
+}
