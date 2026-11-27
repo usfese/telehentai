@@ -18,6 +18,7 @@ const helpText = `发送 e-hentai / exhentai 画廊链接，我会下载整本�
   https://e-hentai.org/g/<gid>/<token>/
   https://exhentai.org/g/<gid>/<token>/
   https://e-hentai.org/s/<pagekey>/<gid>-<n>
+发送 /search 关键词或标签 搜索远程画廊，可在结果下翻页或筛选类别。
 发送 /start 可再次查看本说明。`
 
 // busyText 在队列满或同一画廊正在处理时回复。

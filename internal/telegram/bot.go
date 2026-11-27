@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-telegram/bot"
@@ -35,6 +36,8 @@ type Bot struct {
 	pipe     *pipeline.Pipeline
 	resolver Resolver
 	logger   *slog.Logger
+	searchMu sync.Mutex
+	searches map[string]*searchSession
 }
 
 // New 构造机器人；token 为空时报错。
@@ -79,6 +82,7 @@ func (b *Bot) registerCommands(ctx context.Context) {
 		Commands: []models.BotCommand{
 			{Command: "start", Description: "开始使用"},
 			{Command: "help", Description: "查看使用说明"},
+			{Command: "search", Description: "搜索画廊标题或标签"},
 		},
 	})
 	if err != nil {

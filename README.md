@@ -10,6 +10,7 @@
 - 自建 HTTPS 图床：内置 autocert，或交给 Caddy/Nginx 反向代理
 - 按体积预算分页发布 telegra.ph，多页自动补「上一部分/下一部分」
 - 标签中文翻译（EhTagTranslation），按命名空间分行，消息里每个标签带 `#`
+- Telegram 中使用 `/search 关键词` 搜索 E-Hentai 标题或标签，结果支持翻页和按画廊类别筛选
 - 页数上限保护：超过 `pipeline.max_images` 不下载，只回标题、封面与源链接
 - Docker、systemd、GitHub Actions 部署
 
@@ -48,7 +49,7 @@ go run ./cmd/telehentai run
 
 然后在 Telegram 里给机器人发画廊链接，例如
 `https://e-hentai.org/g/4310985/ad9552b3e4/`，机器人会回复进度，最终给出 telegra.ph 链接。
-启动时会自动注册 `/start`、`/help` 命令；面向普通用户的回复只包含进度、结果链接与通用失败提示，不暴露 Cookie、配置项等部署细节。
+启动时会自动注册 `/start`、`/help`、`/search` 命令。发送 `/search 关键词` 搜索远程 E-Hentai 画廊；可使用站点支持的标签语法（如 `female:lolicon`），并用结果下方的按钮翻页或筛选类别。面向普通用户的回复只包含进度、结果链接与通用失败提示，不暴露 Cookie、配置项等部署细节。
 
 敏感字段也可以用环境变量提供：`TELEHENTAI_TELEGRAM_TOKEN`、`TELEHENTAI_EHENTAI_COOKIE`、`TELEHENTAI_TELEGRAPH_ACCESS_TOKEN`、`TELEHENTAI_TELEGRAM_ALLOWED_USER_IDS`（逗号分隔）。环境变量只在对应配置为空时生效。
 

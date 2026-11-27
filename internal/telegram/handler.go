@@ -16,6 +16,10 @@ import (
 
 // handle 是默认消息处理器。
 func (b *Bot) handle(ctx context.Context, api *bot.Bot, update *models.Update) {
+	if update.CallbackQuery != nil {
+		b.handleSearchCallback(ctx, api, update.CallbackQuery)
+		return
+	}
 	msg := update.Message
 	if msg == nil {
 		// 频道帖子、编辑消息等不是 Message 的更新，先记录下来便于排查。
@@ -44,6 +48,15 @@ func (b *Bot) handle(ctx context.Context, api *bot.Bot, update *models.Update) {
 	if strings.HasPrefix(head, "/") {
 		if isHelpCommand(head) {
 			b.reply(ctx, api, msg, helpText)
+		} else if isSearchCommand(head) {
+			if !b.authorized(msg.From.ID) {
+				if msg.Chat.Type == models.ChatTypePrivate {
+					b.reply(ctx, api, msg, noAccessText)
+				}
+				return
+			}
+			query := strings.TrimSpace(strings.TrimPrefix(text, head))
+			b.startSearch(ctx, api, msg, query)
 		}
 		return
 	}
