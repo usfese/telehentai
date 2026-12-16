@@ -49,7 +49,9 @@ go run ./cmd/telehentai run
 
 然后在 Telegram 里给机器人发画廊链接，例如
 `https://e-hentai.org/g/4310985/ad9552b3e4/`，机器人会回复进度，最终给出 telegra.ph 链接。
-启动时会自动注册 `/start`、`/help`、`/search` 命令。发送 `/search 关键词` 搜索远程 E-Hentai 画廊；中文标签会尝试反向匹配标签数据库，默认使用女性标签，例如 `/search 萝莉`。也可使用站点支持的标签语法（如 `female:lolicon`）。结果按小页显示，并尽可能附上封面；用结果下方的按钮翻页或筛选类别。面向普通用户的回复只包含进度、结果链接与通用失败提示，不暴露 Cookie、配置项等部署细节。
+启动时会自动注册 `/start`、`/help`、`/search` 和 `/maxpages` 命令。发送 `/search 关键词` 搜索远程 E-Hentai 画廊；中文标签会尝试反向匹配标签数据库，默认使用女性标签，例如 `/search 萝莉`。也可使用站点支持的标签语法（如 `female:lolicon`）。结果按小页显示编号、标题和标签，并尽可能附上封面；用结果下方的按钮翻页或筛选类别。
+
+配置在 `telegram.allowed_user_ids` 中的用户可以私聊机器人，发送 `/maxpages` 查看画廊下载页数上限，或发送 `/maxpages 300` 修改上限；`/maxpages 0` 取消此项上限。设置保存在数据目录中，重启后继续生效；未设置时使用 `pipeline.max_images`。即使启用了 `allow_all_users`，也只有白名单用户可以修改。E-Hentai 客户端的 `ehentai.max_pages` 安全限制仍然适用。
 
 敏感字段也可以用环境变量提供：`TELEHENTAI_TELEGRAM_TOKEN`、`TELEHENTAI_EHENTAI_COOKIE`、`TELEHENTAI_TELEGRAPH_ACCESS_TOKEN`、`TELEHENTAI_TELEGRAM_ALLOWED_USER_IDS`（逗号分隔）。环境变量只在对应配置为空时生效。
 

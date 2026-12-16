@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/usfese/telehentai/internal/ehentai"
+	"github.com/usfese/telehentai/internal/store"
 	"github.com/usfese/telehentai/internal/telegraph"
 )
 
@@ -180,6 +183,126 @@ func testJob(gid int) *Job {
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestMaxImagesPersistenceAndFailures(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.MaxImages = 7
+	newPipeline := func() (*Pipeline, error) {
+		return NewWithMaxImagesStore(cfg, newFakeSource(1), &fakePublisher{}, st, st, discardLogger())
+	}
+	p, err := newPipeline()
+	if err != nil || p.MaxImages() != 7 {
+		t.Fatalf("默认上限: p=%v err=%v", p, err)
+	}
+	for _, value := range []int{3, 0} {
+		if err := p.SetMaxImages(value); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := newPipeline()
+		if err != nil || restarted.MaxImages() != value {
+			t.Fatalf("重启后上限: p=%v err=%v，期望 %d", restarted, err, value)
+		}
+	}
+	if err := p.SetMaxImages(-1); err == nil || p.MaxImages() != 0 {
+		t.Fatalf("负数应失败且不更改上限: %v", err)
+	}
+	if value, err := st.LoadMaxImages(); err != nil || value != 0 {
+		t.Fatalf("负数不应更改持久化值: %d, %v", value, err)
+	}
+
+	path := filepath.Join(root, "max_images")
+	if err := os.WriteFile(path, []byte("invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newPipeline(); err == nil {
+		t.Fatal("损坏的上限文件应阻止启动")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "invalid" {
+		t.Fatalf("损坏文件不应被覆盖: %q, %v", data, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetMaxImages(4); err == nil || p.MaxImages() != 0 {
+		t.Fatalf("持久化失败时不应更改上限: %v", err)
+	}
+}
+
+func TestMaxImagesConcurrentUpdates(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewWithMaxImagesStore(testConfig(), newFakeSource(1), &fakePublisher{}, st, st, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(value int) {
+			defer wg.Done()
+			if err := p.SetMaxImages(value); err != nil {
+				t.Errorf("设置上限: %v", err)
+			}
+			_ = p.MaxImages()
+		}(i)
+	}
+	wg.Wait()
+	value, err := st.LoadMaxImages()
+	if err != nil || value != p.MaxImages() {
+		t.Fatalf("持久化值 %d 与当前值 %d 不一致: %v", value, p.MaxImages(), err)
+	}
+}
+
+func TestProcessUsesOneMaxImagesSnapshot(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.MaxImages = 2
+	p, err := NewWithMaxImagesStore(cfg, newFakeSource(3), &fakePublisher{}, st, st, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob(4310985)
+	job.Progress = func(progress Progress) {
+		if progress.Stage == StageMeta {
+			if err := p.SetMaxImages(0); err != nil {
+				t.Errorf("设置上限: %v", err)
+			}
+		}
+	}
+	result, err := p.Process(context.Background(), job)
+	if err != nil || !result.Rejected || result.Limit != 2 {
+		t.Fatalf("任务应使用开始时的上限: %+v, %v", result, err)
+	}
+	job.Progress = func(progress Progress) {
+		if progress.Stage == StagePublishing {
+			if err := p.SetMaxImages(2); err != nil {
+				t.Errorf("设置上限: %v", err)
+			}
+		}
+	}
+	result, err = p.Process(context.Background(), job)
+	if err != nil || result.Rejected || result.Limit != 0 {
+		t.Fatalf("发布中的任务应使用开始时的不限上限: %+v, %v", result, err)
+	}
+	job.Progress = nil
+	result, err = p.Process(context.Background(), job)
+	if err != nil || !result.Rejected || result.Limit != 2 {
+		t.Fatalf("后续任务应使用新上限: %+v, %v", result, err)
+	}
 }
 
 func TestProcessHappyPath(t *testing.T) {

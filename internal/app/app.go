@@ -32,7 +32,10 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		return err
 	}
 	pub := telegraph.New(TelegraphConfig(cfg), tokenStore{st: st}, logger)
-	pipe := pipeline.New(PipelineConfig(cfg), src, pub, st, logger)
+	pipe, err := pipeline.NewWithMaxImagesStore(PipelineConfig(cfg), src, pub, st, st, logger)
+	if err != nil {
+		return err
+	}
 	img, err := imgsrv.New(ImageServerConfig(cfg), st, logger)
 	if err != nil {
 		return err

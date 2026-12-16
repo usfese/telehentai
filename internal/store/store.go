@@ -5,6 +5,7 @@
 //	<root>/galleries/<gid>/0001.webp
 //	<root>/galleries/<gid>/meta.json
 //	<root>/telegraph.json
+//	<root>/max_images
 package store
 
 import (
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/usfese/telehentai/internal/ehentai"
 )
@@ -198,6 +200,49 @@ func (s *Store) HasAll(gid, want int) (bool, error) {
 		return false, err
 	}
 	return len(names) >= want, nil
+}
+
+// LoadMaxImages 读取保存的页数上限；文件不存在时保留 os.ErrNotExist。
+func (s *Store) LoadMaxImages() (int, error) {
+	path := filepath.Join(s.root, "max_images")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("读取页数上限 %s: %w", path, err)
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || value < 0 {
+		return 0, fmt.Errorf("页数上限文件 %s 无效", path)
+	}
+	return value, nil
+}
+
+// SaveMaxImages 原子保存页数上限；0 表示不限。
+func (s *Store) SaveMaxImages(value int) error {
+	if value < 0 {
+		return errors.New("页数上限不能为负数")
+	}
+	tmp, err := os.CreateTemp(s.root, ".max-images-*")
+	if err != nil {
+		return fmt.Errorf("创建页数上限临时文件: %w", err)
+	}
+	name := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+	}()
+	if _, err := tmp.WriteString(strconv.Itoa(value) + "\n"); err != nil {
+		return fmt.Errorf("写入页数上限: %w", err)
+	}
+	if err := tmp.Chmod(filePerm); err != nil {
+		return fmt.Errorf("设置页数上限权限: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭页数上限文件: %w", err)
+	}
+	if err := os.Rename(name, filepath.Join(s.root, "max_images")); err != nil {
+		return fmt.Errorf("提交页数上限: %w", err)
+	}
+	return nil
 }
 
 // TelegraphToken 读取持久化的 telegra.ph access_token；不存在时返回空串而非错误。

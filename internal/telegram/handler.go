@@ -48,6 +48,15 @@ func (b *Bot) handle(ctx context.Context, api *bot.Bot, update *models.Update) {
 	if strings.HasPrefix(head, "/") {
 		if isHelpCommand(head) {
 			b.reply(ctx, api, msg, helpText)
+		} else if isMaxPagesCommand(head) {
+			if msg.Chat.Type != models.ChatTypePrivate {
+				return
+			}
+			if _, ok := b.cfg.AllowedUserIDs[msg.From.ID]; !ok || msg.SenderChat != nil {
+				b.reply(ctx, api, msg, noAccessText)
+				return
+			}
+			b.handleMaxPages(ctx, api, msg, strings.Fields(text)[1:])
 		} else if isSearchCommand(head) {
 			if !b.authorized(msg.From.ID) {
 				if msg.Chat.Type == models.ChatTypePrivate {

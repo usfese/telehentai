@@ -3,6 +3,7 @@ package ehentai
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -26,6 +27,7 @@ type SearchItem struct {
 	URL      string
 	Category string
 	Thumb    string
+	Tags     []string
 }
 
 // SearchResult 包含当前页及可用于下一次搜索的游标。
@@ -72,6 +74,84 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (SearchResult, 
 		return SearchResult{}, fmt.Errorf("搜索结果: %w", err)
 	}
 	return result, nil
+}
+
+// SearchTags 批量读取搜索结果的标签；全部请求成功后才更新 items。
+func (c *Client) SearchTags(ctx context.Context, items []SearchItem) error {
+	const maxBatch = 25 // gdata API 每次最多接受 25 个画廊
+	const maxTags = 100
+	type galleryKey struct {
+		gid   int
+		token string
+	}
+	keys := make([]galleryKey, len(items))
+	for i, item := range items {
+		link, err := ParseLink(item.URL)
+		if err != nil || link.Token == "" {
+			return fmt.Errorf("%w: 无效的搜索结果画廊链接", ErrParse)
+		}
+		keys[i] = galleryKey{link.GID, link.Token}
+	}
+	tags := make(map[galleryKey][]string, len(items))
+	for start := 0; start < len(keys); start += maxBatch {
+		end := min(start+maxBatch, len(keys))
+		gidlist := make([][]any, 0, end-start)
+		requested := make(map[galleryKey]bool, end-start)
+		for _, key := range keys[start:end] {
+			if !requested[key] {
+				gidlist = append(gidlist, []any{key.gid, key.token})
+				requested[key] = true
+			}
+		}
+		payload, err := json.Marshal(map[string]any{
+			"method": "gdata", "gidlist": gidlist, "namespace": 1,
+		})
+		if err != nil {
+			return err
+		}
+		data, _, err := c.getBytes(ctx, http.MethodPost, apiEndpoint, payload,
+			map[string]string{"Content-Type": "application/json"}, maxAPIBytes)
+		if err != nil {
+			return err
+		}
+		var resp struct {
+			Error     string `json:"error"`
+			GMetadata []struct {
+				GID   int      `json:"gid"`
+				Token string   `json:"token"`
+				Error string   `json:"error"`
+				Tags  []string `json:"tags"`
+			} `json:"gmetadata"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return fmt.Errorf("%w: gdata 响应: %v", ErrParse, err)
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("%w: gdata: %s", ErrNotFound, resp.Error)
+		}
+		seen := make(map[galleryKey]bool, len(requested))
+		for _, meta := range resp.GMetadata {
+			if meta.Error != "" {
+				return fmt.Errorf("%w: gdata: %s", ErrNotFound, meta.Error)
+			}
+			key := galleryKey{meta.GID, meta.Token}
+			if !requested[key] || seen[key] || meta.Tags == nil {
+				return fmt.Errorf("%w: gdata 返回无效的画廊标签", ErrParse)
+			}
+			seen[key] = true
+			if len(meta.Tags) > maxTags {
+				meta.Tags = meta.Tags[:maxTags]
+			}
+			tags[key] = meta.Tags
+		}
+		if len(seen) != len(requested) {
+			return fmt.Errorf("%w: gdata 未返回全部画廊元数据", ErrNotFound)
+		}
+	}
+	for i, key := range keys {
+		items[i].Tags = tags[key]
+	}
+	return nil
 }
 
 func searchCursor(cursor string) (string, string, bool) {

@@ -83,6 +83,7 @@ func (b *Bot) registerCommands(ctx context.Context) {
 			{Command: "start", Description: "开始使用"},
 			{Command: "help", Description: "查看使用说明"},
 			{Command: "search", Description: "搜索画廊标题或标签"},
+			{Command: "maxpages", Description: "查询或设置下载页数上限（管理员私聊）"},
 		},
 	})
 	if err != nil {

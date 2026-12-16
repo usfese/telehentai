@@ -3,15 +3,19 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -228,5 +232,114 @@ func TestSearchCallbackPaginatesLocallyBeforeFetching(t *testing.T) {
 	callback(3, "n")
 	if len(resolver.calls) != 1 || resolver.calls[0].Cursor != "remote" || session.offset != 0 {
 		t.Fatalf("remote next: offset %d calls %v", session.offset, resolver.calls)
+	}
+}
+
+type taggedSearchResolver struct {
+	result ehentai.SearchResult
+	pages  [][]string
+	fail   bool
+}
+
+func (r *taggedSearchResolver) ResolveRef(context.Context, ehentai.Link) (ehentai.GalleryRef, error) {
+	return ehentai.GalleryRef{}, nil
+}
+
+func (r *taggedSearchResolver) Search(context.Context, ehentai.SearchOptions) (ehentai.SearchResult, error) {
+	return r.result, nil
+}
+
+func (r *taggedSearchResolver) SearchTags(_ context.Context, items []ehentai.SearchItem) error {
+	var urls []string
+	for i := range items {
+		urls = append(urls, items[i].URL)
+		items[i].Tags = []string{"female:lolicon"}
+	}
+	r.pages = append(r.pages, urls)
+	if r.fail {
+		return errors.New("tag request failed")
+	}
+	return nil
+}
+
+func TestSearchTagsOnInitialPagePaginationAndFilter(t *testing.T) {
+	var messages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		w.Header().Set("Content-Type", "application/json")
+		if method == "sendMessage" || method == "editMessageText" {
+			messages = append(messages, r.FormValue("text"))
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":7,"date":1,"chat":{"id":9,"type":"private"}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+	}))
+	defer server.Close()
+	api, err := bot.New("token", bot.WithSkipGetMe(), bot.WithServerURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &taggedSearchResolver{}
+	for i := 1; i <= 7; i++ {
+		resolver.result.Items = append(resolver.result.Items, ehentai.SearchItem{Title: fmt.Sprintf("gallery %d", i), URL: fmt.Sprintf("https://e-hentai.org/g/%d/abcdef1234/", i)})
+	}
+	b := &Bot{cfg: Config{AllowAllUsers: true}, resolver: resolver, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	b.startSearch(context.Background(), api, &models.Message{From: &models.User{ID: 1}, Chat: models.Chat{ID: 9}}, "test")
+	var id string
+	for key := range b.searches {
+		id = key
+	}
+	if id == "" {
+		t.Fatal("search session not created")
+	}
+	callback := func(revision int, action string) {
+		b.handleSearchCallback(context.Background(), api, &models.CallbackQuery{ID: "id", From: models.User{ID: 1}, Data: fmt.Sprintf("s:%s:%d:%s", id, revision, action), Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: 7, Chat: models.Chat{ID: 9}}}})
+	}
+	resolver.fail = true
+	callback(0, "n")
+	resolver.fail = false
+	callback(1, "c2")
+	if len(resolver.pages) != 3 || len(resolver.pages[0]) != 5 || len(resolver.pages[1]) != 2 || len(resolver.pages[2]) != 5 {
+		t.Fatalf("unexpected fetched pages: %v", resolver.pages)
+	}
+	if !strings.Contains(resolver.pages[1][0], "/6/") || !strings.Contains(resolver.pages[2][0], "/1/") {
+		t.Fatalf("wrong page fetched: %v", resolver.pages)
+	}
+	if len(messages) != 3 || !strings.Contains(messages[0], "女性：#萝莉") || !strings.Contains(messages[1], "标签获取失败") || !strings.Contains(messages[1], "gallery 6") || strings.Contains(messages[1], "#萝莉") || !strings.Contains(messages[2], "女性：#萝莉") {
+		t.Fatalf("unexpected messages: %v", messages)
+	}
+}
+
+func TestSearchTextTagsPreserveLinksAndLength(t *testing.T) {
+	result := ehentai.SearchResult{Items: []ehentai.SearchItem{
+		{Title: "first & <one>", URL: "https://e-hentai.org/g/1/abcdef1234/", Tags: []string{"female:lolicon", "x<&:tag", "other:" + strings.Repeat("界", 5000)}},
+		{Title: "second", URL: "https://e-hentai.org/g/2/abcdef1234/", Tags: []string{"male:shotacon"}},
+	}}
+	got := searchTextWithTagStatus(ehentai.SearchOptions{Query: strings.Repeat("😀", 500)}, result, true)
+	for _, want := range []string{`1. <a href="https://e-hentai.org/g/1/abcdef1234/">first &amp; &lt;one&gt;</a>`, "女性：#萝莉", "x&lt;&amp;：#tag", "\n\n2. <a", "男性：#正太", "标签获取失败"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	visible := html.UnescapeString(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(got, ""))
+	if n := len(utf16.Encode([]rune(visible))); n > 4096 {
+		t.Fatalf("message is %d UTF-16 units", n)
+	}
+}
+
+func TestSearchTagsUnavailableAndFailureDoNotDiscardResults(t *testing.T) {
+	item := ehentai.SearchItem{Title: "gallery", URL: "https://e-hentai.org/g/1/abcdef1234/", Tags: []string{"female:lolicon"}}
+	for _, resolver := range []interface {
+		ResolveRef(context.Context, ehentai.Link) (ehentai.GalleryRef, error)
+	}{&testSearchResolver{}, &taggedSearchResolver{fail: true}} {
+		b := &Bot{resolver: resolver, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		source := ehentai.SearchResult{Items: []ehentai.SearchItem{item}}
+		page := searchPage(source, 0)
+		failed := b.loadSearchTags(context.Background(), &page)
+		text := searchTextWithTagStatus(ehentai.SearchOptions{}, page, failed)
+		if !failed || !strings.Contains(text, "标签获取失败") || !strings.Contains(text, "gallery") || strings.Contains(text, "#萝莉") || len(source.Items[0].Tags) != 1 {
+			t.Fatalf("failure must preserve result without stale tags: %s", text)
+		}
 	}
 }

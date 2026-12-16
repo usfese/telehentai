@@ -20,6 +20,40 @@ func newTestStore(t *testing.T) *Store {
 	return s
 }
 
+func TestMaxImagesStorage(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.LoadMaxImages(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("缺少上限文件应返回 os.ErrNotExist: %v", err)
+	}
+	for _, value := range []int{25, 0, 5} {
+		if err := s.SaveMaxImages(value); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := New(s.Root())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := reopened.LoadMaxImages(); err != nil || got != value {
+			t.Fatalf("重新打开后上限 = %d, %v；期望 %d", got, err, value)
+		}
+	}
+	if err := s.SaveMaxImages(-1); err == nil {
+		t.Fatal("负数上限应被拒绝")
+	}
+	if got, err := s.LoadMaxImages(); err != nil || got != 5 {
+		t.Fatalf("无效写入不应覆盖原值: %d, %v", got, err)
+	}
+	path := filepath.Join(s.Root(), "max_images")
+	for _, invalid := range []string{"", "-1", "1.5", "null", "9999999999999999999999999"} {
+		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.LoadMaxImages(); err == nil {
+			t.Errorf("无效内容 %q 应被拒绝", invalid)
+		}
+	}
+}
+
 func TestNewCreatesDirectories(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "nested", "data")
 	s, err := New(root)

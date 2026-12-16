@@ -23,6 +23,12 @@ type searcher interface {
 	Search(context.Context, ehentai.SearchOptions) (ehentai.SearchResult, error)
 }
 
+type searchTagger interface {
+	SearchTags(context.Context, []ehentai.SearchItem) error
+}
+
+const searchTagsFailed = "\n\n标签获取失败，请稍后重试。"
+
 var searchCategories = []string{"", "Doujinshi", "Manga", "Artist CG", "Game CG", "Western", "Non-H", "Image Set", "Cosplay", "Asian Porn", "Misc"}
 
 const searchLifetime = time.Hour
@@ -97,10 +103,11 @@ func (b *Bot) startSearch(ctx context.Context, api *bot.Bot, msg *models.Message
 	b.searches[id] = s
 	b.searchMu.Unlock()
 	page := searchPage(result, 0)
+	tagsFailed := b.loadSearchTags(ctx, &page)
 	s.mediaIDs = b.sendSearchMedia(ctx, api, s.chatID, s.threadID, page)
 	sent, err := api.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID: msg.Chat.ID, MessageThreadID: msg.MessageThreadID,
-		Text: searchText(options, page), ParseMode: models.ParseModeHTML,
+		Text: searchTextWithTagStatus(options, page, tagsFailed), ParseMode: models.ParseModeHTML,
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
 		ReplyMarkup:        searchKeyboard(id, s.revision, options, page),
 	})
@@ -198,10 +205,11 @@ func (b *Bot) handleSearchCallback(ctx context.Context, api *bot.Bot, q *models.
 		}
 	}
 	page := searchPage(result, offset)
+	tagsFailed := b.loadSearchTags(ctx, &page)
 	newMedia := b.sendSearchMedia(ctx, api, s.chatID, s.threadID, page)
 	nextRevision := s.revision + 1
 	_, err = api.EditMessageText(ctx, &bot.EditMessageTextParams{
-		ChatID: s.chatID, MessageID: s.messageID, Text: searchText(options, page),
+		ChatID: s.chatID, MessageID: s.messageID, Text: searchTextWithTagStatus(options, page, tagsFailed),
 		ParseMode: models.ParseModeHTML, LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
 		ReplyMarkup: searchKeyboard(parts[1], nextRevision, options, page),
 	})
@@ -212,6 +220,37 @@ func (b *Bot) handleSearchCallback(ctx context.Context, api *bot.Bot, q *models.
 	}
 	b.deleteSearchMedia(ctx, api, s.chatID, s.mediaIDs)
 	s.options, s.result, s.offset, s.mediaIDs, s.revision = options, result, offset, newMedia, nextRevision
+}
+
+func (b *Bot) loadSearchTags(ctx context.Context, page *ehentai.SearchResult) bool {
+	if len(page.Items) == 0 {
+		return false
+	}
+	// Keep fetched or partially fetched tags out of the stored search result.
+	page.Items = append([]ehentai.SearchItem(nil), page.Items...)
+	for i := range page.Items {
+		page.Items[i].Tags = nil
+	}
+	client, ok := b.resolver.(searchTagger)
+	if !ok {
+		return true
+	}
+	if err := client.SearchTags(ctx, page.Items); err != nil {
+		b.logger.Warn("获取搜索标签失败", "err", err)
+		for i := range page.Items {
+			page.Items[i].Tags = nil
+		}
+		return true
+	}
+	return false
+}
+
+func searchTextWithTagStatus(options ehentai.SearchOptions, result ehentai.SearchResult, failed bool) string {
+	text := searchText(options, result)
+	if failed {
+		text += searchTagsFailed
+	}
+	return text
 }
 
 // searchPage exposes local page boundaries as well as the remote cursors.
@@ -309,9 +348,18 @@ func searchText(options ehentai.SearchOptions, result ehentai.SearchResult) stri
 	if category == "" {
 		category = "全部"
 	}
-	text := "搜索：" + html.EscapeString(options.Query) + "\n类别：" + html.EscapeString(category)
-	count := len(utf16.Encode([]rune("搜索：" + options.Query + "\n类别：" + category)))
-	shown := 0
+	query := truncate(options.Query, 500)
+	category = truncate(category, 30)
+	text := "搜索：" + html.EscapeString(query) + "\n类别：" + html.EscapeString(category)
+	units := func(s string) int { return len(utf16.Encode([]rune(s))) }
+	count := units("搜索：" + query + "\n类别：" + category)
+	type entry struct {
+		line string
+		tags []string
+	}
+	var entries []entry
+	omitted := false
+	// Reserve space for all gallery links before allocating any to tags.
 	for _, item := range result.Items {
 		if len(item.URL) > 300 {
 			continue
@@ -323,21 +371,36 @@ func searchText(options ehentai.SearchOptions, result ehentai.SearchResult) stri
 		if title == "" {
 			title = item.URL
 		}
-		line := "\n<a href=\"" + html.EscapeString(item.URL) + "\">" + html.EscapeString(title) + "</a>"
-		if item.Category != "" {
-			line += " [" + html.EscapeString(truncate(item.Category, 30)) + "]"
+		itemCategory := truncate(item.Category, 30)
+		prefix := fmt.Sprintf("\n\n%d. ", len(entries)+1)
+		line := prefix + `<a href="` + html.EscapeString(item.URL) + `">` + html.EscapeString(title) + `</a>`
+		visible := prefix + title
+		if itemCategory != "" {
+			line += " [" + html.EscapeString(itemCategory) + "]"
+			visible += " [" + itemCategory + "]"
 		}
-		units := len(utf16.Encode([]rune(title))) + len(utf16.Encode([]rune(truncate(item.Category, 30)))) + 4
-		if count+units > 3900 {
-			text += "\n（部分结果未显示）"
+		if count+units(visible) > 3900 {
+			omitted = true
 			break
 		}
-		text += line
-		count += units
-		shown++
+		count += units(visible)
+		entries = append(entries, entry{line: line, tags: item.Tags})
 	}
-	if shown == 0 {
-		text += "\n没有找到画廊。"
+	if len(entries) == 0 {
+		return text + "\n没有找到画廊。"
+	}
+	for _, item := range entries {
+		text += item.line
+		for _, line := range tagLines(item.tags) {
+			if count+1+units(line) > 3900 {
+				continue
+			}
+			text += "\n" + html.EscapeString(line)
+			count += 1 + units(line)
+		}
+	}
+	if omitted {
+		text += "\n（部分结果未显示）"
 	}
 	return text
 }

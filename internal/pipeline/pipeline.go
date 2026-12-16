@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,10 @@ type Pipeline struct {
 	inflight map[int]struct{}
 	wg       sync.WaitGroup
 	once     sync.Once
+
+	limitMu    sync.RWMutex
+	maxImages  int
+	limitStore MaxImagesStore
 }
 
 // New 构造流水线；QueueSize 与 Workers 至少为 1。
@@ -48,14 +53,62 @@ func New(cfg Config, src Source, pub Publisher, st ImageStore, logger *slog.Logg
 		cfg.DownloadConcurrency = 4
 	}
 	return &Pipeline{
-		cfg:      cfg,
-		src:      src,
-		pub:      pub,
-		store:    st,
-		logger:   logger,
-		queue:    make(chan *Job, cfg.QueueSize),
-		inflight: make(map[int]struct{}),
+		cfg:       cfg,
+		src:       src,
+		pub:       pub,
+		store:     st,
+		logger:    logger,
+		maxImages: cfg.MaxImages,
+		queue:     make(chan *Job, cfg.QueueSize),
+		inflight:  make(map[int]struct{}),
 	}
+}
+
+// MaxImagesStore 持久化运行时页数上限；无保存值时 LoadMaxImages 返回 os.ErrNotExist。
+type MaxImagesStore interface {
+	LoadMaxImages() (int, error)
+	SaveMaxImages(int) error
+}
+
+// NewWithMaxImagesStore 构造可持久化页数上限的流水线。
+func NewWithMaxImagesStore(cfg Config, src Source, pub Publisher, st ImageStore, limits MaxImagesStore, logger *slog.Logger) (*Pipeline, error) {
+	value, err := limits.LoadMaxImages()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("加载页数上限: %w", err)
+	}
+	if err == nil {
+		if value < 0 {
+			return nil, fmt.Errorf("保存的页数上限不能为负数: %d", value)
+		}
+		cfg.MaxImages = value
+	}
+	p := New(cfg, src, pub, st, logger)
+	p.limitStore = limits
+	return p, nil
+}
+
+// MaxImages 返回当前页数上限，0 表示不限。
+func (p *Pipeline) MaxImages() int {
+	p.limitMu.RLock()
+	defer p.limitMu.RUnlock()
+	return p.maxImages
+}
+
+// SetMaxImages 在持久化成功后更新页数上限。
+func (p *Pipeline) SetMaxImages(value int) error {
+	if value < 0 {
+		return errors.New("页数上限不能为负数")
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	if p.limitStore == nil {
+		return errors.New("未配置页数上限存储")
+	}
+	if err := p.limitStore.SaveMaxImages(value); err != nil {
+		return fmt.Errorf("保存页数上限: %w", err)
+	}
+	p.maxImages = value
+	return nil
 }
 
 // Submit 尝试入队。队列已满或同一 gid 正在处理时返回 false。
@@ -122,6 +175,7 @@ func (p *Pipeline) run(ctx context.Context, j *Job) {
 
 // Process 执行单个任务：解析元数据、按需下载、发布 Telegraph 页面。
 func (p *Pipeline) Process(ctx context.Context, j *Job) (Result, error) {
+	limit := p.MaxImages()
 	report := func(pr Progress) {
 		if j.Progress != nil {
 			j.Progress(pr)
@@ -135,12 +189,12 @@ func (p *Pipeline) Process(ctx context.Context, j *Job) (Result, error) {
 	}
 
 	// 超过上限的画廊不下载，只返回标题、封面与源链接。
-	if p.cfg.MaxImages > 0 && meta.FileCount > p.cfg.MaxImages {
+	if limit > 0 && meta.FileCount > limit {
 		report(Progress{Stage: StageDone, Note: "超过页数上限"})
 		res := Result{
 			Rejected:  true,
 			Total:     meta.FileCount,
-			Limit:     p.cfg.MaxImages,
+			Limit:     limit,
 			Title:     meta.Title,
 			SourceURL: meta.URL,
 			Tags:      meta.Tags,
@@ -196,7 +250,7 @@ func (p *Pipeline) Process(ctx context.Context, j *Job) (Result, error) {
 	res.Failed = stats.Failed
 	res.UsedFallback = stats.UsedFallback
 	res.Total = meta.FileCount
-	res.Limit = p.cfg.MaxImages
+	res.Limit = limit
 	res.Title = meta.Title
 	res.SourceURL = meta.URL
 	res.Tags = meta.Tags

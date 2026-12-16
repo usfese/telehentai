@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestSearchQueryCategoryAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Items) != 1 || result.Items[0] != (SearchItem{Title: "Title & More", URL: "https://e-hentai.org/g/123/abcdef1234/", Category: "Manga"}) || result.Next != "next:12345" || result.Prev != "prev:20000" {
+	if len(result.Items) != 1 || !reflect.DeepEqual(result.Items[0], SearchItem{Title: "Title & More", URL: "https://e-hentai.org/g/123/abcdef1234/", Category: "Manga"}) || result.Next != "next:12345" || result.Prev != "prev:20000" {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	opts.Cursor = result.Next
